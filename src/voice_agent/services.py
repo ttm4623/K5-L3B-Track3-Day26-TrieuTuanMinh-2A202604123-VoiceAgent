@@ -66,6 +66,15 @@ def build_llm(cfg: AgentConfig, system_instruction: str):
             api_key=cfg.api_key("anthropic"),
             settings=AnthropicLLMService.Settings(**common),
         )
+    if cfg.llm_provider == "google":
+        # Dùng SDK Gemini gốc: endpoint tương thích OpenAI của Gemini làm hỏng
+        # function calling khi stream (tool call rỗng, thiếu thought_signature → HTTP 400).
+        from pipecat.services.google.llm import GoogleLLMService
+
+        return GoogleLLMService(
+            api_key=cfg.api_key("google"),
+            settings=GoogleLLMService.Settings(**common),
+        )
     raise ValueError(f"LLM provider không hỗ trợ: {cfg.llm_provider}")
 
 

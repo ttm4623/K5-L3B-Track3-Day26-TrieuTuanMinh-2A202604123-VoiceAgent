@@ -16,6 +16,7 @@ import uuid
 from loguru import logger
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame
+from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -42,6 +43,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
     transcript = TranscriptLogger(session_id)
     kb = KnowledgeBase.from_file(cfg.knowledge_path)
     logger.info("Session {} | KB {} mục | {}", session_id, len(kb), cfg.summary())
+    # Ghi cấu hình của phiên (không có key) để đối chiếu khi làm bảng tuning.
+    transcript.write(
+        "config",
+        "session config",
+        **{k: v for k, v in cfg.summary().items() if not k.endswith("_API_KEY")},
+    )
 
     stt = build_stt(cfg)
     llm = build_llm(cfg, build_system_prompt(cfg))
@@ -70,13 +77,28 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
         ]
     )
 
+    # Đo latency mỗi lượt: từ lúc VAD thấy người dùng ngừng nói đến lúc bot phát tiếng đầu tiên.
+    latency = UserBotLatencyObserver()
     worker = PipelineWorker(
         pipeline,
         # enable_metrics: log TTFB/processing time của STT, LLM, TTS -> dùng cho bảng latency.
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=[latency],
     )
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
+
+    @latency.event_handler("on_latency_measured")
+    async def on_latency_measured(observer, seconds):
+        logger.info("User→bot latency: {:.3f}s", seconds)
+        transcript.write("latency", f"{seconds:.3f}", seconds=round(seconds, 3))
+
+    @latency.event_handler("on_latency_breakdown")
+    async def on_latency_breakdown(observer, breakdown):
+        lines = breakdown.turn_contribution_lines()
+        for line in lines:
+            logger.info("latency | {}", line)
+        transcript.write("latency_breakdown", "\n".join(lines))
 
     @user_aggregator.event_handler("on_user_turn_stopped")
     async def on_user_turn_stopped(aggregator, strategy, message):

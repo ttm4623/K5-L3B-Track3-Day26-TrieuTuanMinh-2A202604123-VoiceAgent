@@ -1,4 +1,4 @@
-"""CLI: voice-agent {check, ask, eval, run, submission-check}."""
+"""CLI: voice-agent {check, ask, eval, run, latency, submission-check}."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from .config import PROJECT_ROOT, ConfigError, load_config
 from .evaluation import accuracy, load_cases, run_eval
 from .knowledge import KnowledgeBase
 from .tools import search_knowledge
+from .transcript import LOG_DIR, read_transcript
 
 EVAL_PATH = PROJECT_ROOT / "eval" / "questions.json"
 
@@ -71,6 +73,10 @@ def ping_provider(cfg, provider: str) -> tuple[bool, str]:
             "https://api.anthropic.com/v1/models",
             {"x-api-key": key, "anthropic-version": "2023-06-01"},
         ),
+        "google": (
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            {"x-goog-api-key": key},
+        ),
         "deepgram": ("https://api.deepgram.com/v1/projects", {"Authorization": f"Token {key}"}),
         "cartesia": (
             "https://api.cartesia.ai/voices",
@@ -127,6 +133,51 @@ def cmd_run(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-m", "voice_agent.bot", "--host", args.host, "--port", str(args.port)]
     print(f"→ Mở trình duyệt: http://localhost:{args.port}/client  (Ctrl+C để dừng)")
     return subprocess.call(cmd, env=os.environ.copy())
+
+
+def summarize_session(records: list[dict]) -> dict:
+    """Gom transcript một phiên thành các lượt hỏi-đáp kèm latency đo được."""
+    config = next((r for r in records if r["role"] == "config"), {})
+    turns: list[dict] = []
+    for r in records:
+        if r["role"] == "user":
+            turns.append({"user": r["text"], "latency": None, "bot": [], "interrupted": False})
+        elif not turns:
+            continue
+        elif r["role"] == "latency" and turns[-1]["latency"] is None:
+            turns[-1]["latency"] = r["seconds"]
+        elif r["role"] == "assistant":
+            turns[-1]["bot"].append(r["text"])
+            turns[-1]["interrupted"] |= bool(r.get("interrupted"))
+    measured = [t["latency"] for t in turns if t["latency"] is not None]
+    return {
+        "config": {k: v for k, v in config.items() if k not in ("ts", "session", "role", "text")},
+        "turns": turns,
+        "avg_latency": sum(measured) / len(measured) if measured else None,
+        "measured": len(measured),
+    }
+
+
+def cmd_latency(args: argparse.Namespace) -> int:
+    paths = [Path(p) for p in args.paths] or sorted(
+        LOG_DIR.glob("transcript-*.jsonl"), key=lambda p: p.stat().st_mtime
+    )[-1:]
+    if not paths:
+        print(f"Chưa có transcript trong {LOG_DIR}")
+        return 1
+    for path in paths:
+        s = summarize_session(read_transcript(path))
+        print(f"=== {path.name}")
+        for key, value in s["config"].items():
+            print(f"  {key:<14} {value}")
+        for i, t in enumerate(s["turns"], 1):
+            lat = f"{t['latency']:.2f}s" if t["latency"] is not None else "  —  "
+            cut = "  [bot bị ngắt]" if t["interrupted"] else ""
+            print(f"  {i:>2}. {lat}  Q: {t['user']}{cut}")
+            print(f"      A: {' '.join(t['bot'])[:160]}")
+        avg = f"{s['avg_latency']:.2f}s" if s["avg_latency"] is not None else "—"
+        print(f"  Latency TB: {avg} trên {s['measured']} lượt có số đo\n")
+    return 0
 
 
 def has_video_link(text: str) -> bool:
@@ -218,6 +269,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--host", default="localhost")
     run.add_argument("--port", type=int, default=7860)
     run.set_defaults(func=cmd_run)
+
+    lat = sub.add_parser(
+        "latency", help="Tổng hợp latency + hỏi-đáp từ transcript (mặc định: phiên mới nhất)"
+    )
+    lat.add_argument("paths", nargs="*", help="Đường dẫn transcript-*.jsonl")
+    lat.set_defaults(func=cmd_latency)
 
     sub.add_parser("submission-check", help="Checklist trước khi nộp bài").set_defaults(
         func=cmd_submission_check
